@@ -258,7 +258,11 @@
 		-Server
 	}
 
-	@backend path /webhooks /webhooks/* /health /health/*
+	# `/public/feeds/*` é o feed VrSync dos portais (G-17): quem o lê é o robô
+	# do ZAP/VivaReal/OLX, de fora — sem esta linha ele caía no frontend e
+	# recebia o 404 do Next. Só o feed: o resto de `/public` (site, proposta) é
+	# consumido pelo frontend no servidor e não precisa ficar exposto aqui.
+	@backend path /webhooks /webhooks/* /health /health/* /public/feeds/*
 	handle @backend {
 		reverse_proxy imobiliaria-backend:3001
 	}
@@ -440,4 +444,35 @@ api.vitrine.officestecnologia.com.br {
 	}
 
 	redir https://{$SITE_DOMAIN:www.officestecnologia.com.br}{uri} permanent
+}
+
+# ── Landing page do Offices AI Imobiliária ────────────────────────────────────
+#
+# Mesmo nginx do `www` (`offices-site-site-1`): ele escolhe a pasta pelo Host
+# (`server_name` em `infra/nginx/site.conf` do repositório da imobiliária),
+# então aqui é só apontar o domínio para o mesmo upstream. O Host original
+# segue no reverse_proxy por padrão — é ele que o nginx lê.
+#
+# Dois níveis abaixo do domínio: nem o curinga nem o certificado gratuito da
+# Cloudflare cobrem o nome, mas o desafio DNS daqui emite o certificado dele.
+{$IMOBILIARIA_LP_DOMAIN:lp.imobiliaria.officestecnologia.com.br} {
+	tls {
+		dns cloudflare {$CLOUDFLARE_API_TOKEN}
+		resolvers 1.1.1.1 8.8.8.8
+	}
+
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Frame-Options "DENY"
+		-Server
+	}
+
+	reverse_proxy offices-site-site-1:80
+
+	log {
+		output stdout
+		format json
+	}
 }
