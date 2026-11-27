@@ -363,6 +363,33 @@ lp.{$VITRINE_DOMAIN:vitriny.officestecnologia.com.br} {
 	}
 }
 
+# Landing page do Emissor NFS-e: nginx estático em /opt/nfse-landing (compose
+# `nfse-landing`, repositório ProjetoNFS-e-Nacional/landing-page/deploy), alias
+# `nfse-landing` na rede `borda`.
+fiscal.officestecnologia.com.br {
+	tls {
+		dns cloudflare {$CLOUDFLARE_API_TOKEN}
+		resolvers 1.1.1.1 8.8.8.8
+	}
+
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+
+	reverse_proxy nfse-landing:80
+
+	log {
+		output stdout
+		format json
+	}
+}
+
 # Domínios antigos (antes de virar VitrinyZap, 2026-11-15). Site e landing
 # redirecionam (308, mantém caminho e query: links e QR Codes já divulgados
 # seguem funcionando). A API antiga NÃO redireciona, faz proxy: o APK antigo do
