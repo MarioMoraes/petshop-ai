@@ -19,7 +19,12 @@ import {
 } from './allocation.js'
 import { openCipher } from './crypto.js'
 import { publishPosted } from './entries.js'
-import { confirmIdempotency, hashPayload, reserveIdempotency } from './idempotency.js'
+import {
+  confirmIdempotency,
+  hashPayload,
+  reserveIdempotency,
+  withIdempotencyRetry,
+} from './idempotency.js'
 import { toPaymentResponse, type PaymentResponse } from './mapper.js'
 import { cancelReceipt, createPendingReceipt, issueReceipt } from './receipts.js'
 import { assertMethodEnabled, loadSettings } from './settings.js'
@@ -55,31 +60,33 @@ export interface WrittenPayment {
 export async function recordPayment(actor: ActorContext, input: CreatePaymentInput) {
   const requestHash = hashPayload(input as unknown as Record<string, unknown>)
 
-  const result = await withTenant(
-    actor.tenantId,
-    async (tx) => {
-      const reservation = await reserveIdempotency(
-        tx,
-        actor.tenantId,
-        ENDPOINT,
-        input.idempotencyKey,
-        requestHash,
-      )
-      if (reservation.existingResourceId) {
-        return { repeated: true as const, paymentId: reservation.existingResourceId }
-      }
+  const result = await withIdempotencyRetry(() =>
+    withTenant(
+      actor.tenantId,
+      async (tx) => {
+        const reservation = await reserveIdempotency(
+          tx,
+          actor.tenantId,
+          ENDPOINT,
+          input.idempotencyKey,
+          requestHash,
+        )
+        if (reservation.existingResourceId) {
+          return { repeated: true as const, paymentId: reservation.existingResourceId }
+        }
 
-      const written = await writePaymentInTx(tx, actor, input)
-      await confirmIdempotency(
-        tx,
-        actor.tenantId,
-        ENDPOINT,
-        input.idempotencyKey,
-        written.paymentId,
-      )
-      return { repeated: false as const, ...written }
-    },
-    tenantOptions(actor),
+        const written = await writePaymentInTx(tx, actor, input)
+        await confirmIdempotency(
+          tx,
+          actor.tenantId,
+          ENDPOINT,
+          input.idempotencyKey,
+          written.paymentId,
+        )
+        return { repeated: false as const, ...written }
+      },
+      tenantOptions(actor),
+    ),
   )
 
   if (!result.repeated) await announcePayment(actor, input, result)
@@ -323,6 +330,17 @@ export async function reversePayment(actor: ActorContext, paymentId: string, rea
       }
 
       const account = await lockAccount(tx, actor.tenantId, payment.tutorId)
+
+      // A leitura acima foi sem trava: dois estornos simultâneos passavam os dois e o
+      // tutor ficava devendo o dobro. Sob o lock da conta, o segundo espera o primeiro
+      // e relê o estado já gravado.
+      const current = await tx.payment.findFirst({
+        where: { id: paymentId },
+        select: { status: true },
+      })
+      if (current?.status === 'REVERSED') {
+        throw alreadyReversed('Este pagamento já foi revertido')
+      }
 
       // Primeiro as alocações: reabrir os débitos antes da contrapartida deixa o
       // estado consistente em qualquer ponto de falha da transação.

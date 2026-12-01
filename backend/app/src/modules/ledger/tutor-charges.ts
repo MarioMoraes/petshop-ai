@@ -1,9 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import {
-  getMaintenancePrisma,
-  withTenant,
-  type TenantTransaction,
-} from '@petshop/db'
+import { getMaintenancePrisma, withTenant, type TenantTransaction } from '@petshop/db'
 import {
   DEFAULT_TIMEZONE,
   TUTOR_CHARGE_TTL_HOURS,
@@ -121,130 +117,146 @@ export async function createCharge(
   const tenantId = actor.tenantId
   const now = new Date()
 
-  const context = await withTenant(tenantId, async (tx) => {
-    const credentials = await loadCredentials(tx, tenantId)
-    if (!credentials) {
-      throw onlineChargeUnavailable(
-        'O pagamento online não está conectado. O Asaas do petshop é conectado em Configurações › Integrações.',
-      )
-    }
+  // Dois toques juntos no "Pagar agora" liam os dois "não há link vivo" e criavam dois
+  // checkouts no Asaas. A trava por tutor serializa o trecho inteiro, chamada HTTP
+  // inclusive; o segundo pedido acorda depois do commit do primeiro e reaproveita o link.
+  const { charge, created, context } = await withTenant(
+    tenantId,
+    async (lockTx) => {
+      await lockTx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`tutor-charge:${tenantId}:${tutorId}`}))`
+      const context = await withTenant(tenantId, async (tx) => {
+        const credentials = await loadCredentials(tx, tenantId)
+        if (!credentials) {
+          throw onlineChargeUnavailable(
+            'O pagamento online não está conectado. O Asaas do petshop é conectado em Configurações › Integrações.',
+          )
+        }
 
-    const [tutor, account, tenant, settings] = await Promise.all([
-      tx.tutor.findFirst({
-        where: { id: tutorId, deletedAt: null },
-        select: { fullName: true, socialName: true },
-      }),
-      tx.ledgerAccount.findFirst({ where: { tutorId }, select: { balanceCents: true } }),
-      tx.tenant.findFirstOrThrow({ select: { slug: true, name: true } }),
-      tx.tenantSettings.findUnique({ where: { tenantId }, select: { timezone: true } }),
-    ])
-    if (!tutor) throw onlineChargeUnavailable('Tutor não encontrado')
+        const [tutor, account, tenant, settings] = await Promise.all([
+          tx.tutor.findFirst({
+            where: { id: tutorId, deletedAt: null },
+            select: { fullName: true, socialName: true },
+          }),
+          tx.ledgerAccount.findFirst({ where: { tutorId }, select: { balanceCents: true } }),
+          tx.tenant.findFirstOrThrow({ select: { slug: true, name: true } }),
+          tx.tenantSettings.findUnique({ where: { tenantId }, select: { timezone: true } }),
+        ])
+        if (!tutor) throw onlineChargeUnavailable('Tutor não encontrado')
 
-    // Negativo é dívida (RN-02): o que se cobra é o oposto do saldo.
-    const owes = Math.max(0, -Number(account?.balanceCents ?? 0))
-    const amountCents = options.amountCents ?? owes
-    if (amountCents <= 0) {
-      throw onlineChargeUnavailable('Não há valor em aberto para cobrar.')
-    }
+        // Negativo é dívida (RN-02): o que se cobra é o oposto do saldo.
+        const owes = Math.max(0, -Number(account?.balanceCents ?? 0))
+        const amountCents = options.amountCents ?? owes
+        if (amountCents <= 0) {
+          throw onlineChargeUnavailable('Não há valor em aberto para cobrar.')
+        }
 
-    const live = await tx.tutorCharge.findFirst({
-      where: {
-        tutorId,
-        status: 'PENDING',
-        amountCents: BigInt(amountCents),
-        expiresAt: { gt: new Date(now.getTime() + REUSE_MARGIN_MS) },
-      },
-      orderBy: { createdAt: 'desc' },
-      select: CHARGE_SELECT,
-    })
-
-    return {
-      credentials,
-      amountCents,
-      live,
-      tutorName: tutor.socialName ?? tutor.fullName,
-      tenant,
-      timezone: settings?.timezone ?? DEFAULT_TIMEZONE,
-    }
-  })
-
-  let charge: ChargeRow
-  let created: boolean
-
-  if (context.live) {
-    // Duas abas, dois toques no botão, a recepção gerando de novo: o mesmo link. Dois
-    // checkouts vivos pelo mesmo débito abririam a porta para o tutor pagar duas vezes.
-    charge = context.live
-    created = false
-  } else {
-    const chargeId = randomUUID()
-    const expiresAt = new Date(now.getTime() + TTL_MS)
-
-    let checkout: { checkoutId: string; url: string }
-    try {
-      checkout = await getTutorBillingPort().createCheckout(
-        context.credentials.apiKey,
-        context.credentials.environment,
-        {
-          valueCents: context.amountCents,
-          itemName: context.tenant.name,
-          description: `Conta de ${context.tutorName} no ${context.tenant.name}`,
-          externalReference: chargeId,
-          minutesToExpire: TUTOR_CHARGE_TTL_HOURS * 60,
-          returnUrl: returnUrl(context.tenant.slug),
-        },
-      )
-    } catch (error) {
-      if (error instanceof AsaasHttpError && (error.status === 401 || error.status === 403)) {
-        await recordRejection(tenantId, `O Asaas recusou a chave (${error.status})`)
-        throw onlineChargeUnavailable(
-          'O Asaas recusou a chave do petshop. O administrador precisa reconectá-la em Configurações › Integrações.',
-        )
-      }
-      // O Checkout oferece PIX, e o Asaas só gera PIX para conta com chave Pix cadastrada.
-      // A chave do petshop é boa — por isso isto não é `recordRejection`, que tiraria o
-      // botão do Portal —, mas falta um passo na conta dele que só ele pode dar.
-      if (error instanceof AsaasHttpError && error.status === 400 && /chave pix/i.test(error.message)) {
-        throw onlineChargeUnavailable(
-          'A conta do Asaas do petshop não tem chave Pix. O administrador cadastra uma no Asaas, em Pix › Minhas chaves, e o link passa a ser gerado.',
-        )
-      }
-      throw billingProviderFailed()
-    }
-
-    charge = await withTenant(
-      tenantId,
-      async (tx) => {
-        const row = await tx.tutorCharge.create({
-          data: {
-            id: chargeId,
-            tenantId,
+        const live = await tx.tutorCharge.findFirst({
+          where: {
             tutorId,
-            amountCents: BigInt(context.amountCents),
-            origin: options.origin,
-            checkoutId: checkout.checkoutId,
-            checkoutUrl: checkout.url,
-            expiresAt,
-            createdBy: actor.actorUserId ?? null,
+            status: 'PENDING',
+            amountCents: BigInt(amountCents),
+            expiresAt: { gt: new Date(now.getTime() + REUSE_MARGIN_MS) },
           },
+          orderBy: { createdAt: 'desc' },
           select: CHARGE_SELECT,
         })
-        await recordAudit(tx, {
+
+        return {
+          credentials,
+          amountCents,
+          live,
+          tutorName: tutor.socialName ?? tutor.fullName,
+          tenant,
+          timezone: settings?.timezone ?? DEFAULT_TIMEZONE,
+        }
+      })
+
+      let charge: ChargeRow
+      let created: boolean
+
+      if (context.live) {
+        // Duas abas, dois toques no botão, a recepção gerando de novo: o mesmo link. Dois
+        // checkouts vivos pelo mesmo débito abririam a porta para o tutor pagar duas vezes.
+        charge = context.live
+        created = false
+      } else {
+        const chargeId = randomUUID()
+        const expiresAt = new Date(now.getTime() + TTL_MS)
+
+        let checkout: { checkoutId: string; url: string }
+        try {
+          checkout = await getTutorBillingPort().createCheckout(
+            context.credentials.apiKey,
+            context.credentials.environment,
+            {
+              valueCents: context.amountCents,
+              itemName: context.tenant.name,
+              description: `Conta de ${context.tutorName} no ${context.tenant.name}`,
+              externalReference: chargeId,
+              minutesToExpire: TUTOR_CHARGE_TTL_HOURS * 60,
+              returnUrl: returnUrl(context.tenant.slug),
+            },
+          )
+        } catch (error) {
+          if (error instanceof AsaasHttpError && (error.status === 401 || error.status === 403)) {
+            await recordRejection(tenantId, `O Asaas recusou a chave (${error.status})`)
+            throw onlineChargeUnavailable(
+              'O Asaas recusou a chave do petshop. O administrador precisa reconectá-la em Configurações › Integrações.',
+            )
+          }
+          // O Checkout oferece PIX, e o Asaas só gera PIX para conta com chave Pix cadastrada.
+          // A chave do petshop é boa — por isso isto não é `recordRejection`, que tiraria o
+          // botão do Portal —, mas falta um passo na conta dele que só ele pode dar.
+          if (
+            error instanceof AsaasHttpError &&
+            error.status === 400 &&
+            /chave pix/i.test(error.message)
+          ) {
+            throw onlineChargeUnavailable(
+              'A conta do Asaas do petshop não tem chave Pix. O administrador cadastra uma no Asaas, em Pix › Minhas chaves, e o link passa a ser gerado.',
+            )
+          }
+          throw billingProviderFailed()
+        }
+
+        charge = await withTenant(
           tenantId,
-          actorUserId: actor.actorUserId ?? null,
-          action: 'ledger.tutor_charge_created',
-          entity: 'tutor_charge',
-          entityId: chargeId,
-          after: { tutorId, amountCents: context.amountCents, origin: options.origin },
-          ipAddress: actor.ipAddress ?? null,
-          userAgent: actor.userAgent ?? null,
-        })
-        return row
-      },
-      tenantOptions(actor),
-    )
-    created = true
-  }
+          async (tx) => {
+            const row = await tx.tutorCharge.create({
+              data: {
+                id: chargeId,
+                tenantId,
+                tutorId,
+                amountCents: BigInt(context.amountCents),
+                origin: options.origin,
+                checkoutId: checkout.checkoutId,
+                checkoutUrl: checkout.url,
+                expiresAt,
+                createdBy: actor.actorUserId ?? null,
+              },
+              select: CHARGE_SELECT,
+            })
+            await recordAudit(tx, {
+              tenantId,
+              actorUserId: actor.actorUserId ?? null,
+              action: 'ledger.tutor_charge_created',
+              entity: 'tutor_charge',
+              entityId: chargeId,
+              after: { tutorId, amountCents: context.amountCents, origin: options.origin },
+              ipAddress: actor.ipAddress ?? null,
+              userAgent: actor.userAgent ?? null,
+            })
+            return row
+          },
+          tenantOptions(actor),
+        )
+        created = true
+      }
+      return { charge, created, context }
+    },
+    // O Asaas tem 15 s de teto; a espera de quem chegou segundo cabe aqui também.
+    { ...tenantOptions(actor), timeoutMs: 40_000 },
+  )
 
   let sent: boolean | null = null
   if (options.send) {

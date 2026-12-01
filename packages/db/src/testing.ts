@@ -51,11 +51,33 @@ export function readTestDatabaseUrls(): TestDatabaseUrls {
   }
 
   const databaseName = process.env.TEST_DATABASE_NAME ?? new URL(appUrl).pathname.slice(1)
+  assertTestDatabase(databaseName, [appUrl, migrationUrl, maintenanceUrl])
   return {
     appUrl: withDatabaseName(appUrl, databaseName),
     migrationUrl: withDatabaseName(migrationUrl, databaseName),
     maintenanceUrl: withDatabaseName(maintenanceUrl, databaseName),
     databaseName,
+  }
+}
+
+const TEST_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', 'postgres'])
+
+/**
+ * A suíte trunca tabelas entre os testes: uma URL de produção colada em
+ * `TEST_DATABASE_URL` apagaria a base. Só passa banco `petshop_test*` em host local
+ * (ou no serviço `postgres` do CI).
+ */
+export function assertTestDatabase(databaseName: string, urls: string[]): void {
+  if (!databaseName.startsWith('petshop_test')) {
+    throw new Error(
+      `Banco de teste recusado: "${databaseName}" não começa com petshop_test. A suíte trunca tabelas.`,
+    )
+  }
+  for (const url of urls) {
+    const host = new URL(url).hostname
+    if (!TEST_HOSTS.has(host)) {
+      throw new Error(`Banco de teste recusado: host "${host}" não é local. A suíte trunca tabelas.`)
+    }
   }
 }
 

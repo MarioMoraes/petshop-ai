@@ -75,32 +75,19 @@ export async function reserveIdempotency(
     return { existingResourceId: existing.resourceId }
   }
 
-  try {
-    await tx.ledgerIdempotencyKey.create({
-      data: {
-        tenantId,
-        endpoint,
-        key,
-        requestHash,
-        // Substituído por `confirmIdempotency`. A chave em si já está reservada, que é
-        // o que impede a segunda requisição concorrente de criar um recurso paralelo.
-        resourceId: key,
-      },
-    })
-  } catch (error) {
-    // Corrida: duas requisições idênticas chegaram juntas e a outra ganhou o índice
-    // único. Quem perde relê — e vai encontrar o `resource_id` da vencedora, que é
-    // exatamente o comportamento que a idempotência promete.
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-      const winner = await tx.ledgerIdempotencyKey.findFirst({
-        where: { tenantId, endpoint, key },
-        select: { requestHash: true, resourceId: true },
-      })
-      if (winner && winner.requestHash !== requestHash) throw idempotencyConflict()
-      return { existingResourceId: winner?.resourceId ?? null }
-    }
-    throw error
-  }
+  // Sem try/catch aqui: no Postgres o P2002 aborta a transação, e reler dentro dela
+  // dá 25P02. Quem perde a corrida refaz tudo em `withIdempotencyRetry`.
+  await tx.ledgerIdempotencyKey.create({
+    data: {
+      tenantId,
+      endpoint,
+      key,
+      requestHash,
+      // Substituído por `confirmIdempotency`. A chave em si já está reservada, que é
+      // o que impede a segunda requisição concorrente de criar um recurso paralelo.
+      resourceId: key,
+    },
+  })
 
   return { existingResourceId: null }
 }
@@ -116,4 +103,20 @@ export async function confirmIdempotency(
     where: { tenantId, endpoint, key },
     data: { resourceId },
   })
+}
+
+/**
+ * Duas requisições idênticas chegaram juntas e a outra ganhou o índice único. A
+ * transação perdedora está abortada; uma nova, depois do commit da vencedora, acha a
+ * chave em `reserveIdempotency` e devolve o recurso dela — a promessa da RN-04.
+ */
+export async function withIdempotencyRetry<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run()
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      return run()
+    }
+    throw error
+  }
 }

@@ -83,7 +83,7 @@ export async function getSubscription(tenantId: string): Promise<SubscriptionVie
  * a pessoa desistiu do cartão e quer PIX, ou escolheu outro plano — e o que ficou para trás
  * no Asaas é cancelado, para não sobrar uma assinatura PIX gerando cobrança sem dono.
  */
-export async function startCheckout(
+async function startCheckoutUnlocked(
   actor: SubscriptionActor,
   input: StartCheckoutInput,
 ): Promise<CheckoutResponse> {
@@ -280,7 +280,7 @@ function mesesRestantes(periodEndsAt: Date | null, now: Date): number {
  * Escolher de novo o plano em vigor, com uma descida agendada, **desfaz o agendamento** —
  * é o único jeito de voltar atrás, e por isso não cai no "já está neste plano".
  */
-export async function changePlan(
+async function changePlanUnlocked(
   actor: SubscriptionActor,
   input: ChangeSubscriptionPlanInput,
 ): Promise<SubscriptionView> {
@@ -549,7 +549,7 @@ export async function cancelSubscriptionForTermination(tenantId: string): Promis
  * novo, e o grandfathering do preço é por par plano×ciclo. Pedir o ciclo atual desfaz a
  * troca agendada e devolve ao Asaas o ciclo e o valor contratados.
  */
-export async function changeCycle(
+async function changeCycleUnlocked(
   actor: SubscriptionActor,
   input: ChangeSubscriptionCycleInput,
 ): Promise<SubscriptionView> {
@@ -614,4 +614,43 @@ export async function changeCycle(
     auditoria,
   )
   return getSubscription(actor.tenantId)
+}
+
+/**
+ * Assinar, trocar de plano e trocar de ciclo leem a linha, chamam o Asaas e só então
+ * gravam. Dois cliques juntos passavam os dois pela leitura: duas assinaturas vivas no
+ * Asaas, ou duas cobranças da diferença. A trava consultiva por estabelecimento segura a
+ * transação vazia enquanto a operação roda — a segunda espera e relê o que a primeira
+ * gravou. Uma chave só para as três, porque elas também correm uma contra a outra.
+ */
+async function serialized<T>(tenantId: string, run: () => Promise<T>): Promise<T> {
+  return withTenant(
+    tenantId,
+    async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`subscription:${tenantId}`}))`
+      return run()
+    },
+    // O Asaas tem 15 s de teto por chamada, e a subida anual faz até duas.
+    { timeoutMs: 60_000 },
+  )
+}
+
+export function startCheckout(
+  actor: SubscriptionActor,
+  input: StartCheckoutInput,
+): Promise<CheckoutResponse> {
+  return serialized(actor.tenantId, () => startCheckoutUnlocked(actor, input))
+}
+
+export function changePlan(
+  actor: SubscriptionActor,
+  input: ChangeSubscriptionPlanInput,
+): Promise<SubscriptionView> {
+  return serialized(actor.tenantId, () => changePlanUnlocked(actor, input))
+}
+
+export function changeCycle(
+  ...args: Parameters<typeof changeCycleUnlocked>
+): ReturnType<typeof changeCycleUnlocked> {
+  return serialized(args[0].tenantId, () => changeCycleUnlocked(...args))
 }

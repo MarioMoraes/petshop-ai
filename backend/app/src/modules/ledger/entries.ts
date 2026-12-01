@@ -10,7 +10,12 @@ import { tenantOptions } from './actor.js'
 import { lockAccount, openAccount, postEntry, type PostedEntry } from './accounts.js'
 import { absorbLeftoverCredit } from './allocation.js'
 import { openCipher } from './crypto.js'
-import { confirmIdempotency, hashPayload, reserveIdempotency } from './idempotency.js'
+import {
+  confirmIdempotency,
+  hashPayload,
+  reserveIdempotency,
+  withIdempotencyRetry,
+} from './idempotency.js'
 import { toEntryResponse, type LedgerEntryResponse } from './mapper.js'
 
 /**
@@ -87,73 +92,76 @@ export async function createManualEntry(
 
   const requestHash = hashPayload(input as unknown as Record<string, unknown>)
 
-  const result = await withTenant(
-    actor.tenantId,
-    async (tx) => {
-      const reservation = await reserveIdempotency(
-        tx,
-        actor.tenantId,
-        'POST /v1/ledger/entries',
-        input.idempotencyKey,
-        requestHash,
-      )
-      if (reservation.existingResourceId) {
-        return { repeated: true as const, entryId: reservation.existingResourceId }
-      }
+  const result = await withIdempotencyRetry(() =>
+    withTenant(
+      actor.tenantId,
+      async (tx) => {
+        const reservation = await reserveIdempotency(
+          tx,
+          actor.tenantId,
+          'POST /v1/ledger/entries',
+          input.idempotencyKey,
+          requestHash,
+        )
+        if (reservation.existingResourceId) {
+          return { repeated: true as const, entryId: reservation.existingResourceId }
+        }
 
-      const account = await openAccount(tx, actor.tenantId, input.tutorId)
-      const cipher = input.internalNotes ? await openCipher(tx, actor.tenantId) : null
+        const account = await openAccount(tx, actor.tenantId, input.tutorId)
+        const cipher = input.internalNotes ? await openCipher(tx, actor.tenantId) : null
 
-      const entry = await postEntry(tx, actor, account.balanceCents, {
-        accountId: account.id,
-        tutorId: input.tutorId,
-        direction: input.direction,
-        amountCents: input.amountCents,
-        category: input.category as EntryCategory,
-        description: input.description,
-        internalNotesEncrypted:
-          cipher && input.internalNotes ? cipher.encrypt(input.internalNotes) : null,
-        sourceType: 'MANUAL',
-        petId: input.petId ?? null,
-        ...(input.occurredAt ? { occurredAt: new Date(input.occurredAt) } : {}),
-      })
-
-      // RN-07: se havia crédito solto de um pagamento anterior, ele quita este débito
-      // agora — senão o extrato mostraria "você tem crédito" e "você deve" pelo mesmo
-      // dinheiro.
-      if (input.direction === 'DEBIT') {
-        await absorbLeftoverCredit(tx, actor.tenantId, account.id, entry.id, input.amountCents)
-      }
-
-      await confirmIdempotency(
-        tx,
-        actor.tenantId,
-        'POST /v1/ledger/entries',
-        input.idempotencyKey,
-        entry.id,
-      )
-
-      await recordAudit(tx, {
-        tenantId: actor.tenantId,
-        actorUserId: actor.actorUserId ?? null,
-        action: input.category === 'DISCOUNT' ? 'ledger.discount_granted' : 'ledger.entry_created',
-        entity: 'ledger_entry',
-        entityId: entry.id,
-        after: {
+        const entry = await postEntry(tx, actor, account.balanceCents, {
+          accountId: account.id,
           tutorId: input.tutorId,
           direction: input.direction,
           amountCents: input.amountCents,
-          category: input.category,
+          category: input.category as EntryCategory,
           description: input.description,
-          balanceAfterCents: entry.balanceAfterCents,
-        },
-        ipAddress: actor.ipAddress ?? null,
-        userAgent: actor.userAgent ?? null,
-      })
+          internalNotesEncrypted:
+            cipher && input.internalNotes ? cipher.encrypt(input.internalNotes) : null,
+          sourceType: 'MANUAL',
+          petId: input.petId ?? null,
+          ...(input.occurredAt ? { occurredAt: new Date(input.occurredAt) } : {}),
+        })
 
-      return { repeated: false as const, entryId: entry.id, entry }
-    },
-    tenantOptions(actor),
+        // RN-07: se havia crédito solto de um pagamento anterior, ele quita este débito
+        // agora — senão o extrato mostraria "você tem crédito" e "você deve" pelo mesmo
+        // dinheiro.
+        if (input.direction === 'DEBIT') {
+          await absorbLeftoverCredit(tx, actor.tenantId, account.id, entry.id, input.amountCents)
+        }
+
+        await confirmIdempotency(
+          tx,
+          actor.tenantId,
+          'POST /v1/ledger/entries',
+          input.idempotencyKey,
+          entry.id,
+        )
+
+        await recordAudit(tx, {
+          tenantId: actor.tenantId,
+          actorUserId: actor.actorUserId ?? null,
+          action:
+            input.category === 'DISCOUNT' ? 'ledger.discount_granted' : 'ledger.entry_created',
+          entity: 'ledger_entry',
+          entityId: entry.id,
+          after: {
+            tutorId: input.tutorId,
+            direction: input.direction,
+            amountCents: input.amountCents,
+            category: input.category,
+            description: input.description,
+            balanceAfterCents: entry.balanceAfterCents,
+          },
+          ipAddress: actor.ipAddress ?? null,
+          userAgent: actor.userAgent ?? null,
+        })
+
+        return { repeated: false as const, entryId: entry.id, entry }
+      },
+      tenantOptions(actor),
+    ),
   )
 
   // RN-04: a repetição devolve o mesmo recurso e **não** republica o evento — o

@@ -232,6 +232,35 @@ describe('MOD-AI-04 — a confirmação', () => {
     expect(trilha.after).toMatchObject({ conversationId, tutorId })
   })
 
+  it('quando dois turnos confirmam a mesma proposta ao mesmo tempo, então um agendamento é criado', async () => {
+    const portal = installFakePortal({
+      async availability() {
+        return gradeComUmHorario()
+      },
+    })
+    installFakeModel(
+      { tools: [{ name: 'proporAgendamento', input: ARGS_AGENDAMENTO }] },
+      { reply: 'Confirma quinta às 09:00 com a Ana?' },
+    )
+    const conversationId = await givenInbound()
+    await answer(tenant.tenantId, conversationId)
+    const viva = await propostaViva(conversationId)
+
+    const confirmar = {
+      tools: [{ name: 'confirmarProposta', input: { confirmationToken: viva.confirmationToken } }],
+    }
+    installFakeModel(confirmar, confirmar, { reply: 'Pronto!' }, { reply: 'Pronto!' })
+    await callWebhook(token, upsertPayload({ text: 'sim' }))
+    await callWebhook(token, upsertPayload({ text: 'sim, pode marcar' }))
+    // Dois runners na mesma conversa: o disparo do webhook e o varredor, por exemplo.
+    await Promise.allSettled([
+      answer(tenant.tenantId, conversationId),
+      answer(tenant.tenantId, conversationId),
+    ])
+
+    expect(portal.calls.filter((call) => call.method === 'book')).toHaveLength(1)
+  })
+
   it('AC-03: a proposta vencida é recusada, e o agente é mandado consultar de novo', async () => {
     const portal = installFakePortal({
       async availability() {

@@ -159,6 +159,10 @@ async function assertNotLastAdmin(
   tenantId: string,
   membershipId: string,
 ): Promise<void> {
+  // Dois administradores rebaixando um ao outro contavam juntos "sobra um" e o
+  // estabelecimento ficava sem nenhum. A trava serializa as guardas do mesmo tenant até
+  // o commit; em READ COMMITTED a contagem seguinte já vê o que a primeira gravou.
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`last-admin:${tenantId}`}))`
   const remainingAdmins = await tx.membership.count({
     where: { tenantId, roleKey: 'TENANT_ADMIN', status: 'ACTIVE', id: { not: membershipId } },
   })

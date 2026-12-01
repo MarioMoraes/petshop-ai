@@ -17,7 +17,12 @@ import { openAccount, postEntry } from './accounts.js'
 import { applyAllocations } from './allocation.js'
 import { openCipher } from './crypto.js'
 import { publishPosted } from './entries.js'
-import { confirmIdempotency, hashPayload, reserveIdempotency } from './idempotency.js'
+import {
+  confirmIdempotency,
+  hashPayload,
+  reserveIdempotency,
+  withIdempotencyRetry,
+} from './idempotency.js'
 import { toPurchaseResponse, type PackagePurchaseResponse } from './mapper.js'
 import { createPendingReceipt, issueReceipt } from './receipts.js'
 import { assertMethodEnabled, loadSettings } from './settings.js'
@@ -149,7 +154,11 @@ export async function updatePackage(
         entity: 'service_package',
         entityId: packageId,
         before: { name: before.name, priceCents: Number(before.priceCents), active: before.active },
-        after: { name: updated.name, priceCents: Number(updated.priceCents), active: updated.active },
+        after: {
+          name: updated.name,
+          priceCents: Number(updated.priceCents),
+          active: updated.active,
+        },
         ipAddress: actor.ipAddress ?? null,
         userAgent: actor.userAgent ?? null,
       })
@@ -196,170 +205,172 @@ export async function purchasePackage(
 
   const requestHash = hashPayload({ packageId, ...input } as unknown as Record<string, unknown>)
 
-  const result = await withTenant(
-    actor.tenantId,
-    async (tx) => {
-      const reservation = await reserveIdempotency(
-        tx,
-        actor.tenantId,
-        PURCHASE_ENDPOINT,
-        input.idempotencyKey,
-        requestHash,
-      )
-      if (reservation.existingResourceId) {
-        return { repeated: true as const, purchaseId: reservation.existingResourceId }
-      }
+  const result = await withIdempotencyRetry(() =>
+    withTenant(
+      actor.tenantId,
+      async (tx) => {
+        const reservation = await reserveIdempotency(
+          tx,
+          actor.tenantId,
+          PURCHASE_ENDPOINT,
+          input.idempotencyKey,
+          requestHash,
+        )
+        if (reservation.existingResourceId) {
+          return { repeated: true as const, purchaseId: reservation.existingResourceId }
+        }
 
-      const pkg = await tx.servicePackage.findFirst({ where: { id: packageId } })
-      if (!pkg) throw notFound('Pacote não encontrado')
-      if (!pkg.active) throw packageUnavailable('Este pacote não está mais disponível para venda')
+        const pkg = await tx.servicePackage.findFirst({ where: { id: packageId } })
+        if (!pkg) throw notFound('Pacote não encontrado')
+        if (!pkg.active) throw packageUnavailable('Este pacote não está mais disponível para venda')
 
-      const settings = await loadSettings(tx, actor.tenantId)
-      assertMethodEnabled(settings, input.paymentMethod)
+        const settings = await loadSettings(tx, actor.tenantId)
+        assertMethodEnabled(settings, input.paymentMethod)
 
-      if (input.petId) await assertPetBelongs(tx, input.petId, input.tutorId)
+        if (input.petId) await assertPetBelongs(tx, input.petId, input.tutorId)
 
-      const priceCents = input.priceOverrideCents ?? Number(pkg.priceCents)
-      const snapshot: PurchaseSnapshot = {
-        name: pkg.name,
-        serviceIds: pkg.serviceIds,
-        credits: pkg.credits,
-        priceCents,
-        validityDays: pkg.validityDays,
-      }
+        const priceCents = input.priceOverrideCents ?? Number(pkg.priceCents)
+        const snapshot: PurchaseSnapshot = {
+          name: pkg.name,
+          serviceIds: pkg.serviceIds,
+          credits: pkg.credits,
+          priceCents,
+          validityDays: pkg.validityDays,
+        }
 
-      const account = await openAccount(tx, actor.tenantId, input.tutorId)
-      const now = new Date()
-      const expiresAt = new Date(now.getTime() + pkg.validityDays * 24 * 3_600_000)
+        const account = await openAccount(tx, actor.tenantId, input.tutorId)
+        const now = new Date()
+        const expiresAt = new Date(now.getTime() + pkg.validityDays * 24 * 3_600_000)
 
-      // 1) A venda — o débito.
-      const saleEntry = await postEntry(tx, actor, account.balanceCents, {
-        accountId: account.id,
-        tutorId: input.tutorId,
-        direction: 'DEBIT',
-        amountCents: priceCents,
-        category: 'PACKAGE_PURCHASE',
-        description: `${pkg.name} — ${pkg.credits} créditos`.slice(0, 200),
-        sourceType: 'PACKAGE',
-        petId: input.petId ?? null,
-        occurredAt: now,
-      })
-
-      // 2) O pagamento — o crédito que quita a venda.
-      const paymentEntry = await postEntry(tx, actor, saleEntry.balanceAfterCents, {
-        accountId: account.id,
-        tutorId: input.tutorId,
-        direction: 'CREDIT',
-        amountCents: priceCents,
-        category: 'PAYMENT',
-        description: `Pagamento — ${PAYMENT_METHOD_LABELS[input.paymentMethod]}`,
-        sourceType: 'PAYMENT',
-        occurredAt: now,
-      })
-
-      const payment = await tx.payment.create({
-        data: {
-          tenantId: actor.tenantId,
+        // 1) A venda — o débito.
+        const saleEntry = await postEntry(tx, actor, account.balanceCents, {
           accountId: account.id,
           tutorId: input.tutorId,
-          amountCents: BigInt(priceCents),
-          method: input.paymentMethod,
-          receivedAt: now,
-          receivedBy: actor.actorUserId ?? null,
-          entryId: paymentEntry.id,
-        },
-        select: { id: true },
-      })
-
-      // Mesmo vínculo do pagamento avulso: o lançamento de crédito aponta para o
-      // pagamento que o originou, e é por ele que a tela acha o recibo.
-      await tx.ledgerEntry.update({
-        where: { id: paymentEntry.id },
-        data: { sourceId: payment.id },
-      })
-
-      await applyAllocations(
-        tx,
-        actor.tenantId,
-        payment.id,
-        [{ debitEntryId: saleEntry.id, amountCents: priceCents }],
-        'AUTO_FIFO',
-      )
-
-      await tx.ledgerAccount.update({
-        where: { id: account.id },
-        data: { lastPaymentAt: now },
-      })
-
-      const purchase = await tx.packagePurchase.create({
-        data: {
-          tenantId: actor.tenantId,
-          tutorId: input.tutorId,
-          packageId,
+          direction: 'DEBIT',
+          amountCents: priceCents,
+          category: 'PACKAGE_PURCHASE',
+          description: `${pkg.name} — ${pkg.credits} créditos`.slice(0, 200),
+          sourceType: 'PACKAGE',
           petId: input.petId ?? null,
-          snapshot: snapshot as unknown as object,
-          creditsTotal: pkg.credits,
+          occurredAt: now,
+        })
+
+        // 2) O pagamento — o crédito que quita a venda.
+        const paymentEntry = await postEntry(tx, actor, saleEntry.balanceAfterCents, {
+          accountId: account.id,
+          tutorId: input.tutorId,
+          direction: 'CREDIT',
+          amountCents: priceCents,
+          category: 'PAYMENT',
+          description: `Pagamento — ${PAYMENT_METHOD_LABELS[input.paymentMethod]}`,
+          sourceType: 'PAYMENT',
+          occurredAt: now,
+        })
+
+        const payment = await tx.payment.create({
+          data: {
+            tenantId: actor.tenantId,
+            accountId: account.id,
+            tutorId: input.tutorId,
+            amountCents: BigInt(priceCents),
+            method: input.paymentMethod,
+            receivedAt: now,
+            receivedBy: actor.actorUserId ?? null,
+            entryId: paymentEntry.id,
+          },
+          select: { id: true },
+        })
+
+        // Mesmo vínculo do pagamento avulso: o lançamento de crédito aponta para o
+        // pagamento que o originou, e é por ele que a tela acha o recibo.
+        await tx.ledgerEntry.update({
+          where: { id: paymentEntry.id },
+          data: { sourceId: payment.id },
+        })
+
+        await applyAllocations(
+          tx,
+          actor.tenantId,
+          payment.id,
+          [{ debitEntryId: saleEntry.id, amountCents: priceCents }],
+          'AUTO_FIFO',
+        )
+
+        await tx.ledgerAccount.update({
+          where: { id: account.id },
+          data: { lastPaymentAt: now },
+        })
+
+        const purchase = await tx.packagePurchase.create({
+          data: {
+            tenantId: actor.tenantId,
+            tutorId: input.tutorId,
+            packageId,
+            petId: input.petId ?? null,
+            snapshot: snapshot as unknown as object,
+            creditsTotal: pkg.credits,
+            purchasedAt: now,
+            expiresAt,
+            paymentId: payment.id,
+            entryId: saleEntry.id,
+            createdBy: actor.actorUserId ?? null,
+          },
+          select: { id: true },
+        })
+
+        // A venda de pacote é um pagamento como outro qualquer, e o tutor que entregou
+        // R$ 320 no balcão tem o mesmo direito ao comprovante.
+        const receipt = await createPendingReceipt(tx, actor.tenantId, {
+          paymentId: payment.id,
+          tutorId: input.tutorId,
+          receivedAt: now,
+        })
+
+        await confirmIdempotency(
+          tx,
+          actor.tenantId,
+          PURCHASE_ENDPOINT,
+          input.idempotencyKey,
+          purchase.id,
+        )
+
+        await recordAudit(tx, {
+          tenantId: actor.tenantId,
+          actorUserId: actor.actorUserId ?? null,
+          action:
+            input.priceOverrideCents !== undefined
+              ? 'ledger.package_price_overridden'
+              : 'ledger.package_purchased',
+          entity: 'package_purchase',
+          entityId: purchase.id,
+          after: {
+            tutorId: input.tutorId,
+            packageName: pkg.name,
+            creditsTotal: pkg.credits,
+            priceCents,
+            catalogPriceCents: Number(pkg.priceCents),
+            expiresAt: expiresAt.toISOString(),
+          },
+          ipAddress: actor.ipAddress ?? null,
+          userAgent: actor.userAgent ?? null,
+        })
+
+        return {
+          repeated: false as const,
+          purchaseId: purchase.id,
+          saleEntry,
+          paymentEntry,
+          paymentId: payment.id,
+          priceCents,
           purchasedAt: now,
           expiresAt,
-          paymentId: payment.id,
-          entryId: saleEntry.id,
-          createdBy: actor.actorUserId ?? null,
-        },
-        select: { id: true },
-      })
-
-      // A venda de pacote é um pagamento como outro qualquer, e o tutor que entregou
-      // R$ 320 no balcão tem o mesmo direito ao comprovante.
-      const receipt = await createPendingReceipt(tx, actor.tenantId, {
-        paymentId: payment.id,
-        tutorId: input.tutorId,
-        receivedAt: now,
-      })
-
-      await confirmIdempotency(
-        tx,
-        actor.tenantId,
-        PURCHASE_ENDPOINT,
-        input.idempotencyKey,
-        purchase.id,
-      )
-
-      await recordAudit(tx, {
-        tenantId: actor.tenantId,
-        actorUserId: actor.actorUserId ?? null,
-        action:
-          input.priceOverrideCents !== undefined
-            ? 'ledger.package_price_overridden'
-            : 'ledger.package_purchased',
-        entity: 'package_purchase',
-        entityId: purchase.id,
-        after: {
-          tutorId: input.tutorId,
           packageName: pkg.name,
           creditsTotal: pkg.credits,
-          priceCents,
-          catalogPriceCents: Number(pkg.priceCents),
-          expiresAt: expiresAt.toISOString(),
-        },
-        ipAddress: actor.ipAddress ?? null,
-        userAgent: actor.userAgent ?? null,
-      })
-
-      return {
-        repeated: false as const,
-        purchaseId: purchase.id,
-        saleEntry,
-        paymentEntry,
-        paymentId: payment.id,
-        priceCents,
-        purchasedAt: now,
-        expiresAt,
-        packageName: pkg.name,
-        creditsTotal: pkg.credits,
-        receiptId: receipt.id,
-      }
-    },
-    tenantOptions(actor),
+          receiptId: receipt.id,
+        }
+      },
+      tenantOptions(actor),
+    ),
   )
 
   if (!result.repeated) {
@@ -671,7 +682,11 @@ export async function updatePurchase(
             direction: 'CREDIT',
             amountCents: refundCents,
             category: 'ADJUSTMENT',
-            description: `Cancelamento de ${snapshot.name} — ${creditsLeft} crédito(s) devolvido(s)`.slice(0, 200),
+            description:
+              `Cancelamento de ${snapshot.name} — ${creditsLeft} crédito(s) devolvido(s)`.slice(
+                0,
+                200,
+              ),
             sourceType: 'PACKAGE',
           })
           refundEntryId = entry.id
@@ -817,7 +832,10 @@ export async function revertRedemption(
   }
 
   if (usages.length > 0) {
-    logger.info({ tenantId, attendanceId, reverted: usages.length }, 'créditos de pacote devolvidos')
+    logger.info(
+      { tenantId, attendanceId, reverted: usages.length },
+      'créditos de pacote devolvidos',
+    )
   }
   return usages.length
 }
