@@ -235,6 +235,17 @@ export async function reverseEntryInTx(
 
   const account = await lockAccount(tx, actor.tenantId, original.tutorId)
 
+  // A leitura acima foi sem trava: dois estornos simultâneos passavam os dois e o saldo
+  // andava o dobro. Sob o lock da conta, o segundo espera o primeiro e relê o estado já
+  // gravado. O índice único em `reverses_entry_id` é a guarda do banco.
+  const current = await tx.ledgerEntry.findFirst({
+    where: { id: original.id },
+    select: { status: true },
+  })
+  if (current?.status === 'REVERSED') {
+    throw alreadyReversed('Este lançamento já foi estornado')
+  }
+
   const reversal = await postEntry(tx, actor, account.balanceCents, {
     accountId: original.accountId,
     tutorId: original.tutorId,

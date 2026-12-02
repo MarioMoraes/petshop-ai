@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { afterAll, beforeEach, describe, expect, it } from 'vitest'
-import { createManualEntry } from '../../src/modules/ledger/entries.js'
+import { createManualEntry, reverseEntry } from '../../src/modules/ledger/entries.js'
 import { recordPayment } from '../../src/modules/ledger/payments.js'
 import {
   actorOf,
@@ -209,7 +209,12 @@ describe('o pagamento no balcão, ao mesmo tempo', () => {
   it('quando a mesma chave chega com outro valor, então recusa e não grava', async () => {
     await dever(15000)
     const idempotencyKey = randomUUID()
-    const base = { tutorId, method: 'PIX_MANUAL', receivedAt: new Date().toISOString(), idempotencyKey }
+    const base = {
+      tutorId,
+      method: 'PIX_MANUAL',
+      receivedAt: new Date().toISOString(),
+      idempotencyKey,
+    }
     await pagar({ ...base, amountCents: 15000 })
 
     const response = await pagar({ ...base, amountCents: 9000 })
@@ -239,5 +244,59 @@ describe('o pagamento no balcão, ao mesmo tempo', () => {
 
     expect(respostas.map((r) => r.statusCode).sort()).toEqual([200, 409])
     expect(await balanceOf(tenant, tutorId)).toBe(-15000)
+  })
+})
+
+describe('o estorno de lançamento, ao mesmo tempo', () => {
+  it('quando dois estornos do mesmo lançamento chegam juntos, então só um estorna', async () => {
+    const { entryId } = await createManualEntry(
+      actorOf(tenant),
+      {
+        tutorId,
+        direction: 'DEBIT',
+        amountCents: 15000,
+        category: 'SERVICE',
+        description: 'Banho',
+        occurredAt: new Date(Date.now() - 86_400_000).toISOString(),
+        idempotencyKey: randomUUID(),
+      },
+      { canCredit: true },
+    )
+    // A função da rota, e não a rota: a requisição HTTP fica parada antes do banco
+    // enquanto a trava está segura, e a corrida nunca se forma.
+    const estornar = (reason: string) =>
+      reverseEntry(actorOf(tenant), entryId, reason).then(
+        () => 'ESTORNOU',
+        (error: { code?: string }) => {
+          if (error.code === 'ERR_LEDGER_004') return 'JA_ESTORNADO'
+          throw error
+        },
+      )
+
+    /**
+     * A corrida é forçada: uma conexão à parte segura a conta do tutor até os dois
+     * estornos já terem lido o lançamento como POSTED e estarem parados na trava da
+     * conta — o intervalo em que o código antigo deixava os dois passarem.
+     */
+    let pedidos: Promise<Awaited<ReturnType<typeof estornar>>[]> = Promise.resolve([])
+    await ownerPrisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM ledger_accounts WHERE tutor_id = ${tutorId}::uuid FOR UPDATE`
+        pedidos = Promise.all([estornar('Primeiro clique'), estornar('Segundo clique')])
+        for (let i = 0; i < 30; i += 1) {
+          const [linha] = await ownerPrisma.$queryRaw<{ esperando: number }[]>`
+            SELECT count(*)::int AS esperando FROM pg_stat_activity
+             WHERE wait_event_type = 'Lock' AND query ILIKE '%ledger_accounts%'`
+          if ((linha?.esperando ?? 0) >= 2) break
+          await new Promise((resolve) => setTimeout(resolve, 100))
+        }
+      },
+      { timeout: 10_000 },
+    )
+    const respostas = await pedidos
+
+    expect(respostas.sort()).toEqual(['ESTORNOU', 'JA_ESTORNADO'])
+    expect(await ownerPrisma.ledgerEntry.count({ where: { reversesEntryId: entryId } })).toBe(1)
+    expect(await balanceOf(tenant, tutorId)).toBe(0)
   })
 })
