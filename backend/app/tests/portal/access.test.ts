@@ -368,3 +368,54 @@ describe('GET /portal/v1/tenant — a tela de login', () => {
     })
   })
 })
+
+describe('AC-05 — força bruta em paralelo', () => {
+  it('quando vinte palpites errados chegam ao mesmo tempo, então o desafio é bloqueado e o código certo não vale mais', async () => {
+    await givenTutor(tenant, { phone: TELEFONE })
+    const desafio = (await pedirCodigo(TELEFONE)).json()
+    const enviado = messages.codes[0]?.code as string
+    const errado = enviado === '000000' ? '111111' : '000000'
+
+    const tentar = (code: string) =>
+      callApi({
+        ...asVisitor(tenant),
+        method: 'POST',
+        url: '/portal/v1/access/verify',
+        payload: { challengeId: desafio.challengeId, code },
+      })
+
+    const respostas = await Promise.all(Array.from({ length: 20 }, () => tentar(errado)))
+    // Depois do bloqueio, quem chega atrasado já não acha o desafio vivo e leva a
+    // resposta única de código inválido (422). O que importa é que o teto valeu.
+    const status = respostas.map((r) => r.statusCode)
+    expect(status.every((s) => s === 422 || s === 429)).toBe(true)
+    expect(status).toContain(429)
+
+    const row = await ownerPrisma.portalLinkChallenge.findUniqueOrThrow({
+      where: { id: desafio.challengeId },
+    })
+    expect(row.attempts).toBeGreaterThanOrEqual(PORTAL_MAX_ATTEMPTS)
+    expect(row.blocked).toBe(true)
+
+    expect((await tentar(enviado)).statusCode).not.toBe(200)
+  })
+
+  it('quando o código certo chega duas vezes ao mesmo tempo, então vincula uma vez', async () => {
+    await givenTutor(tenant, { phone: TELEFONE })
+    const desafio = (await pedirCodigo(TELEFONE)).json()
+    const enviado = messages.codes[0]?.code as string
+
+    const respostas = await Promise.all(
+      [0, 1].map(() =>
+        callApi({
+          ...asVisitor(tenant),
+          method: 'POST',
+          url: '/portal/v1/access/verify',
+          payload: { challengeId: desafio.challengeId, code: enviado },
+        }),
+      ),
+    )
+    const status = respostas.map((r) => r.statusCode).sort()
+    expect(status).toEqual([200, 422])
+  })
+})

@@ -118,24 +118,37 @@ async function registerAttempt(request: VerifyRequest): Promise<void> {
     if (!challenge) return null
     if (codeMatches(challenge.codeHash, hashCode(challenge.id, input.code))) return null
 
-    const attempts = challenge.attempts + 1
-    // Seis dígitos são 10⁶ combinações; sem este teto um script acerta em minutos.
-    const exhausted = attempts >= PORTAL_MAX_ATTEMPTS
-
-    await tx.portalLinkChallenge.update({
+    /**
+     * A soma é do banco, e não `lido + 1`: vinte palpites em paralelo leriam todos o
+     * mesmo `attempts` e gravariam o mesmo número, e o teto nunca chegaria. O
+     * `increment` trava a linha, então cada palpite recebe a sua contagem.
+     */
+    const { attempts } = await tx.portalLinkChallenge.update({
       where: { id: challenge.id },
-      data: {
-        attempts,
-        ...(exhausted ? { blocked: true, consumedAt: new Date() } : {}),
-      },
+      data: { attempts: { increment: 1 } },
+      select: { attempts: true },
+    })
+    // Seis dígitos são 10⁶ combinações; sem este teto um script acerta em minutos.
+    if (attempts < PORTAL_MAX_ATTEMPTS) return null
+
+    await tx.portalLinkChallenge.updateMany({
+      where: { id: challenge.id, consumedAt: null },
+      data: { blocked: true, consumedAt: new Date() },
     })
 
-    return exhausted
-      ? { challengeId: challenge.id, identifierHash: challenge.identifierHash, attempts }
-      : null
+    return {
+      challengeId: challenge.id,
+      identifierHash: challenge.identifierHash,
+      attempts,
+      // Só o palpite que alcançou o teto avisa; os que chegaram junto só levam o 429.
+      announce: attempts === PORTAL_MAX_ATTEMPTS,
+    }
   })
 
   if (!outcome) return
+  if (!outcome.announce) {
+    throw tooManyAttempts('Muitas tentativas. Peça um código novo em alguns minutos.')
+  }
 
   await startCooldown(actor.tenantId, outcome.identifierHash)
   await recordSecurityEvent({
@@ -190,10 +203,13 @@ async function consumeChallenge(
   }
 
   // Daqui para baixo o código está certo: a pessoa provou posse do contato.
-  await tx.portalLinkChallenge.update({
-    where: { id: challenge.id },
+  // Condicional: dois envios do código certo juntos leem o desafio vivo, e só um pode
+  // consumi-lo — o outro recebe a resposta de código inválido.
+  const consumed = await tx.portalLinkChallenge.updateMany({
+    where: { id: challenge.id, consumedAt: null, blocked: false },
     data: { consumedAt: new Date() },
   })
+  if (consumed.count !== 1) throw invalidCode()
 
   if (challenge.ambiguous) throw ambiguousIdentifier()
   if (!challenge.tutorId) throw invalidCode()
