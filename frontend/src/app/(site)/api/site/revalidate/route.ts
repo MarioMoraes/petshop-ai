@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto'
 import { NextResponse } from 'next/server'
 import { revalidateTag } from 'next/cache'
 import { siteTag } from '@/lib/site-api'
@@ -24,10 +25,24 @@ import { siteTag } from '@/lib/site-api'
  * `semVazias` aplica no backend (`packages/service-kit/src/env.ts`); aqui o Next lê
  * `process.env` direto, sem passar por lá.
  */
-const SECRET = process.env.SITE_REVALIDATE_SECRET || 'dev-site-revalidate-secret'
+/**
+ * O segredo de desenvolvimento só vale fora de produção: escrito no repositório, ele
+ * seria a senha de qualquer um. Sem a variável em produção a rota fecha — a revalidação
+ * para e o site cai no TTL, que é o defeito barato.
+ */
+const SECRET =
+  process.env.SITE_REVALIDATE_SECRET ||
+  (process.env.NODE_ENV === 'production' ? null : 'dev-site-revalidate-secret')
+
+function segredoConfere(recebido: string | null): boolean {
+  if (!SECRET || !recebido) return false
+  const a = Buffer.from(recebido)
+  const b = Buffer.from(SECRET)
+  return a.length === b.length && timingSafeEqual(a, b)
+}
 
 export async function POST(request: Request) {
-  if (request.headers.get('x-site-revalidate-secret') !== SECRET) {
+  if (!segredoConfere(request.headers.get('x-site-revalidate-secret'))) {
     return NextResponse.json({ error: 'não autorizado' }, { status: 401 })
   }
 
