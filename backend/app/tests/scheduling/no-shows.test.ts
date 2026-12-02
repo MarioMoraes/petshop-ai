@@ -112,3 +112,36 @@ describe('faltas', () => {
     expect(negado.statusCode).toBe(403)
   })
 })
+
+describe('transição simultânea', () => {
+  it('quando "Cancelar" e "Falta" chegam várias vezes ao mesmo tempo, então só uma transição vale', async () => {
+    const serviceId = await givenService(tenant, { name: 'Banho corrida', priceCents: 8_000 })
+    const professionalId = await givenProfessional(tenant, {
+      name: 'Ana corrida',
+      serviceIds: [serviceId],
+    })
+    const { petId } = await givenPet(tenant, { name: 'Thor corrida' })
+    const booking = await createBooking(actor(), {
+      petId,
+      professionalId,
+      startsAt: quintaDistante(),
+      items: [{ serviceId }],
+    })
+
+    const resultados = await Promise.allSettled(
+      Array.from({ length: 8 }, (_, i) =>
+        i % 2 === 0 ? cancel(actor(), booking.id, {}) : markNoShow(actor(), booking.id),
+      ),
+    )
+
+    expect(resultados.filter((r) => r.status === 'fulfilled')).toHaveLength(1)
+    for (const r of resultados) {
+      if (r.status === 'rejected') expect((r.reason as { code?: string }).code).toBe('ERR_AGENDA_006')
+    }
+
+    const logs = await ownerPrisma.appointmentStatusLog.count({
+      where: { appointmentId: booking.id, toStatus: { in: ['CANCELLED', 'NO_SHOW'] } },
+    })
+    expect(logs).toBe(1)
+  })
+})

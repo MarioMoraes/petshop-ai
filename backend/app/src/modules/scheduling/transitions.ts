@@ -85,10 +85,24 @@ async function applyTransition(
 ): Promise<void> {
   assertTransition(from, to)
 
-  await tx.appointment.update({
-    where: { id: appointmentId },
+  /**
+   * Grava só se o agendamento ainda está no estado lido. "Cancelar" e "Falta" juntos,
+   * ou dois check-outs com chaves diferentes, leem o mesmo `from`; sem a condição, os
+   * dois passariam — dois eventos, e no par cancelar×falta duas taxas, de fontes que o
+   * índice único do ledger não junta.
+   */
+  const claimed = await tx.appointment.updateMany({
+    where: { id: appointmentId, status: from },
     data: { status: to, ...data },
   })
+  if (claimed.count !== 1) {
+    throw new AppError(
+      'ERR_AGENDA_006',
+      'Este agendamento acabou de mudar de situação — atualize a tela',
+      undefined,
+      { from, to },
+    )
+  }
 
   await tx.appointmentStatusLog.create({
     data: {
