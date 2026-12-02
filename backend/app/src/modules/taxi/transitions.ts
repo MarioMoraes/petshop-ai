@@ -140,6 +140,19 @@ async function applyTransition(
   const cipher = await openCipher(tx, actor.tenantId)
   const timestampField = TIMESTAMP_FIELD[to]
 
+  /**
+   * A transição só grava se a corrida ainda está no estado lido. Duas requisições
+   * juntas (dois cliques em "Cancelar", o motorista e a recepção) leem o mesmo `from`;
+   * sem a condição, as duas passariam e o cancelamento descontaria o preço duas vezes.
+   */
+  const claimed = await tx.taxiRide.updateMany({
+    where: { id: rideId, status: from },
+    data: { status: to },
+  })
+  if (claimed.count !== 1) {
+    throw invalidTransition('Esta corrida acabou de mudar de situação — atualize a tela')
+  }
+
   const updated = await tx.taxiRide.update({
     where: { id: rideId },
     data: {
@@ -321,7 +334,10 @@ async function removeCharge(
   // agendamento e o lançamento discordando sobre quanto o tutor deve.
   if (!appointment || appointment.status === 'COMPLETED') return false
 
-  await tx.appointmentItem.deleteMany({ where: { id: ride.appointmentItemId } })
+  // O valor só volta ao total se este cancelamento apagou o item: um segundo que
+  // chegasse junto descontaria o mesmo preço de novo.
+  const deleted = await tx.appointmentItem.deleteMany({ where: { id: ride.appointmentItemId } })
+  if (deleted.count !== 1) return false
   await tx.appointment.update({
     where: { id: appointmentId },
     data: { totalCents: { decrement: ride.priceCents } },

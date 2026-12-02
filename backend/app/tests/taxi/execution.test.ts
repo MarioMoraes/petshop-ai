@@ -342,6 +342,41 @@ describe('MOD-TAXI-09 — falha e cancelamento', () => {
     expect(Number(total.totalCents)).toBe(8000)
   })
 
+  it('quando o cancelamento chega várias vezes ao mesmo tempo, então o valor volta ao agendamento uma vez', async () => {
+    await enableTaxi(tenant, { defaultPriceCents: 2000 })
+    const driverId = await givenDriver(tenant)
+    const appointment = await givenAppointment(tenant)
+    const rideId = await givenRide(appointment, driverId)
+
+    const respostas = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        callApi({
+          ...asAdmin(tenant),
+          method: 'POST',
+          url: `/v1/taxi/rides/${rideId}/cancel`,
+          payload: { reason: 'TUTOR_REQUEST' },
+        }),
+      ),
+    )
+
+    const status = respostas.map((r) => r.statusCode)
+    expect(status.filter((s) => s === 200)).toHaveLength(1)
+    expect(status.every((s) => s === 200 || (s >= 400 && s < 500))).toBe(true)
+
+    const total = await withTenant(tenant.tenantId, (tx) =>
+      tx.appointment.findUniqueOrThrow({
+        where: { id: appointment.appointmentId },
+        select: { totalCents: true },
+      }),
+    )
+    expect(Number(total.totalCents)).toBe(8000)
+
+    const logs = await withTenant(tenant.tenantId, (tx) =>
+      tx.taxiRideStatusLog.count({ where: { rideId, toStatus: 'CANCELLED' } }),
+    )
+    expect(logs).toBe(1)
+  })
+
   it('AC-04: cancelada, a mesma perna pode ser pedida de novo', async () => {
     await enableTaxi(tenant)
     const driverId = await givenDriver(tenant)
