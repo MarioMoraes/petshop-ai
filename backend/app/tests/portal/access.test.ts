@@ -370,7 +370,7 @@ describe('GET /portal/v1/tenant — a tela de login', () => {
 })
 
 describe('AC-05 — força bruta em paralelo', () => {
-  it('quando vinte palpites errados chegam ao mesmo tempo, então o desafio é bloqueado e o código certo não vale mais', async () => {
+  it('quando os cinco palpites do teto chegam ao mesmo tempo, então os cinco contam e o desafio é bloqueado', async () => {
     await givenTutor(tenant, { phone: TELEFONE })
     const desafio = (await pedirCodigo(TELEFONE)).json()
     const enviado = messages.codes[0]?.code as string
@@ -384,17 +384,37 @@ describe('AC-05 — força bruta em paralelo', () => {
         payload: { challengeId: desafio.challengeId, code },
       })
 
-    const respostas = await Promise.all(Array.from({ length: 20 }, () => tentar(errado)))
-    // Depois do bloqueio, quem chega atrasado já não acha o desafio vivo e leva a
-    // resposta única de código inválido (422). O que importa é que o teto valeu.
-    const status = respostas.map((r) => r.statusCode)
-    expect(status.every((s) => s === 422 || s === 429)).toBe(true)
-    expect(status).toContain(429)
+    /**
+     * A corrida é forçada, e não esperada: uma conexão à parte segura a linha do
+     * desafio até os palpites já o terem lido e estarem parados na trava para gravar.
+     * É o intervalo exato em que `lido + 1` perdia contagens — os cinco gravavam 1 e o
+     * desafio seguia aberto. São cinco, e não vinte, porque o pool do teste tem cinco
+     * conexões: o resto ficaria na fila do pool, que serializa e esconde a corrida.
+     */
+    let pedidos: Promise<Awaited<ReturnType<typeof tentar>>[]> = Promise.resolve([])
+    await ownerPrisma.$transaction(
+      async (tx) => {
+        await tx.$queryRaw`SELECT id FROM portal_link_challenges WHERE id = ${desafio.challengeId}::uuid FOR UPDATE`
+        pedidos = Promise.all(Array.from({ length: PORTAL_MAX_ATTEMPTS }, () => tentar(errado)))
+        for (let i = 0; i < 30; i += 1) {
+          const [linha] = await ownerPrisma.$queryRaw<{ esperando: number }[]>`
+            SELECT count(*)::int AS esperando FROM pg_stat_activity
+             WHERE wait_event_type = 'Lock' AND query ILIKE '%portal_link_challenges%'`
+          if ((linha?.esperando ?? 0) >= PORTAL_MAX_ATTEMPTS - 1) break
+          await new Promise((resolve) => setTimeout(resolve, 100))
+        }
+      },
+      { timeout: 10_000 },
+    )
+    const status = (await pedidos).map((r) => r.statusCode)
+
+    expect(status.filter((s) => s === 429)).toHaveLength(1)
+    expect(status.filter((s) => s === 422)).toHaveLength(PORTAL_MAX_ATTEMPTS - 1)
 
     const row = await ownerPrisma.portalLinkChallenge.findUniqueOrThrow({
       where: { id: desafio.challengeId },
     })
-    expect(row.attempts).toBeGreaterThanOrEqual(PORTAL_MAX_ATTEMPTS)
+    expect(row.attempts).toBe(PORTAL_MAX_ATTEMPTS)
     expect(row.blocked).toBe(true)
 
     expect((await tentar(enviado)).statusCode).not.toBe(200)

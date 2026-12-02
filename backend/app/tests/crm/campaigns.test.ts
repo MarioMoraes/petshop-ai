@@ -14,6 +14,7 @@ import {
   resetDatabase,
   type FakeMessaging,
   type TenantFixture,
+  ownerPrisma,
 } from './fixtures.js'
 
 /** MOD-CRM-07 e MOD-CRM-12 — campanhas. */
@@ -205,6 +206,30 @@ describe('campanha manual — o disparo', () => {
     })
 
     expect(second.statusCode).toBe(409)
+  })
+
+  it('quando "Disparar" chega várias vezes ao mesmo tempo, então abre uma execução e cada tutor recebe uma mensagem', async () => {
+    await givenTutorWithPet(fixture, { name: 'Ana Elegível' })
+    const created = await createCampaign()
+    const campaignId = created.json().id
+
+    const respostas = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        callApi({
+          ...asAdmin(fixture),
+          method: 'POST',
+          url: `/v1/crm/campaigns/${campaignId}/run`,
+          payload: { expectedTargets: 1 },
+        }),
+      ),
+    )
+
+    const status = respostas.map((r) => r.statusCode)
+    expect(status.filter((s) => s === 200 || s === 201)).toHaveLength(1)
+    expect(status.filter((s) => s === 409)).toHaveLength(7)
+
+    const runs = await ownerPrisma.campaignRun.count({ where: { campaignId } })
+    expect(runs).toBe(1)
   })
 
   it('recusa segmento que não alcança ninguém', async () => {

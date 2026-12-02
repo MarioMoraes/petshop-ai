@@ -237,6 +237,30 @@ describe('o produto usado no atendimento', () => {
     })
     expect(devolucao.quantity.toString()).toBe('2')
   })
+
+  it('quando "Anular" chega várias vezes ao mesmo tempo, então devolve ao lote uma vez', async () => {
+    const produto = await vacina()
+    const lote = await entrada(produto, '5', { batchCode: 'A1', expiresAt: emDias(200) })
+    const atendimento = await givenAttendance(fixture)
+    await usar(atendimento, [{ name: 'x', productId: produto, lotId: lote, quantity: '2' }])
+
+    const respostas = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        callApi({
+          ...admin,
+          method: 'POST',
+          url: `/v1/attendances/${atendimento.attendanceId}/void`,
+          payload: { reason: 'Registrado no pet errado' },
+        }),
+      ),
+    )
+
+    const status = respostas.map((r) => r.statusCode)
+    expect(status.filter((s) => s === 200)).toHaveLength(1)
+    expect(status.every((s) => s === 200 || (s >= 400 && s < 500))).toBe(true)
+    expect(await saldo(lote)).toBe('5')
+    expect(await ownerPrisma.stockMovement.count({ where: { type: 'VOID_RETURN' } })).toBe(1)
+  })
 })
 
 // ─── Uso interno (MOD-ESTOQUE-08) ────────────────────────────────────────────

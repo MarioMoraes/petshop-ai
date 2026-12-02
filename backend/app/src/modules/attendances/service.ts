@@ -342,6 +342,17 @@ export async function voidAttendance(
         throw invalid('Este atendimento já foi anulado')
       }
 
+      /**
+       * A posse da anulação vem antes da devolução ao estoque. Dois "Anular" juntos
+       * leem o atendimento vivo; sem esta gravação condicional, os dois devolveriam o
+       * insumo ao lote e o saldo subiria duas vezes.
+       */
+      const claimed = await tx.attendance.updateMany({
+        where: { id, status: { not: 'VOIDED' } },
+        data: { status: 'VOIDED' },
+      })
+      if (claimed.count !== 1) throw invalid('Este atendimento já foi anulado')
+
       // AC-04 do MOD-ESTOQUE-07: o que o atendimento tirou do estoque volta ao lote.
       await getInventoryPort().returnAll(
         tx,

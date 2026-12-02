@@ -617,7 +617,16 @@ export async function deliver(
 
 export async function openRun(tenantId: string, campaignId: string, now: Date): Promise<string> {
   return withTenant(tenantId, async (tx) => {
-    await tx.campaign.update({ where: { id: campaignId }, data: { status: 'RUNNING' } })
+    /**
+     * Condicional, e não a guarda do `runCampaign` sozinha: dois cliques em "Disparar"
+     * passam juntos pela leitura, e cada um abriria uma execução. O `dedupeKey` da
+     * mensagem leva o `runId`, então o tutor receberia a promoção duas vezes.
+     */
+    const claimed = await tx.campaign.updateMany({
+      where: { id: campaignId, status: { notIn: ['RUNNING', 'DONE', 'CANCELLED'] } },
+      data: { status: 'RUNNING' },
+    })
+    if (claimed.count !== 1) throw campaignBusy('Esta campanha já está em execução')
     const run = await tx.campaignRun.create({
       data: { tenantId, campaignId, startedAt: now },
       select: { id: true },
