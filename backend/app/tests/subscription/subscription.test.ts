@@ -317,13 +317,18 @@ describe('atraso e carência', () => {
     return row!
   }
 
+  /** O vencimento da próxima renovação: a cobrança que ainda não foi paga. */
+  async function proximoVencimento() {
+    return (await linha())!.currentPeriodEndsAt!.toISOString().slice(0, 10)
+  }
+
   it('vencida, a conta fica em atraso e continua gravando', async () => {
     const row = await assinaturaPaga()
     await webhook({
       event: 'PAYMENT_OVERDUE',
       payment: {
         customer: row.providerCustomerId,
-        dueDate: '2026-09-10',
+        dueDate: await proximoVencimento(),
         invoiceUrl: 'https://sandbox.asaas.com/i/atraso',
       },
     })
@@ -341,6 +346,100 @@ describe('atraso e carência', () => {
       payload: { name: 'Banho', category: 'BATH', baseDurationMin: 60 },
     })
     expect(escrita.statusCode).not.toBe(423)
+  })
+
+  it('quando o atraso da cobrança chega depois do pagamento dela, então a conta continua ativa', async () => {
+    await assinar({ plan: 'PRO', method: 'PIX', cpfCnpj: CPF })
+    const row = (await linha())!
+    const cobranca = { customer: row.providerCustomerId, dueDate: '2026-12-01' }
+
+    await webhook({ event: 'PAYMENT_RECEIVED', payment: cobranca })
+    await webhook({ event: 'PAYMENT_OVERDUE', payment: cobranca })
+
+    expect((await linha())?.status).toBe('ACTIVE')
+    expect((await conta())?.status).toBe('ACTIVE')
+  })
+
+  it('quando a cobrança seguinte vence sem pagamento, então o atraso ainda vale', async () => {
+    await assinar({ plan: 'PRO', method: 'PIX', cpfCnpj: CPF })
+    const row = (await linha())!
+    await webhook({
+      event: 'PAYMENT_RECEIVED',
+      payment: { customer: row.providerCustomerId, dueDate: '2026-12-01' },
+    })
+    await webhook({
+      event: 'PAYMENT_OVERDUE',
+      payment: { customer: row.providerCustomerId, dueDate: '2027-01-01' },
+    })
+
+    expect((await linha())?.status).toBe('PAST_DUE')
+  })
+
+  describe('a reserva do evento que ficou presa', () => {
+    async function reservaOrfa(eventId: string, minutos: number) {
+      await ownerPrisma.webhookEvent.create({
+        data: {
+          provider: 'asaas',
+          externalEventId: eventId,
+          eventType: 'PAYMENT_CONFIRMED',
+          status: 'PROCESSING',
+          receivedAt: new Date(Date.now() - minutos * 60_000),
+        },
+      })
+    }
+
+    it('quando o processo caiu no meio e o Asaas reentrega, então a conta é ativada', async () => {
+      await assinar({ plan: 'PRO', method: 'PIX', cpfCnpj: CPF })
+      const row = (await linha())!
+      await reservaOrfa('evt_orfao', 10)
+
+      const response = await webhook({
+        id: 'evt_orfao',
+        event: 'PAYMENT_CONFIRMED',
+        payment: { customer: row.providerCustomerId },
+      })
+
+      expect(response.statusCode).toBe(200)
+      expect((await linha())?.status).toBe('ACTIVE')
+      expect(
+        (await ownerPrisma.webhookEvent.findFirst({ where: { externalEventId: 'evt_orfao' } }))
+          ?.status,
+      ).toBe('PROCESSED')
+    })
+
+    it('quando a reserva é recente, então a reentrega não faz nada', async () => {
+      await assinar({ plan: 'PRO', method: 'PIX', cpfCnpj: CPF })
+      const row = (await linha())!
+      await reservaOrfa('evt_em_curso', 1)
+
+      await webhook({
+        id: 'evt_em_curso',
+        event: 'PAYMENT_CONFIRMED',
+        payment: { customer: row.providerCustomerId },
+      })
+
+      expect((await linha())?.status).toBe('PENDING')
+    })
+
+    it('quando duas reentregas chegam juntas sobre a reserva órfã, então só uma assume', async () => {
+      await assinar({ plan: 'PRO', method: 'PIX', cpfCnpj: CPF })
+      const row = (await linha())!
+      await reservaOrfa('evt_dupla', 10)
+      const corpo = {
+        id: 'evt_dupla',
+        event: 'PAYMENT_CONFIRMED',
+        payment: { customer: row.providerCustomerId },
+      }
+
+      const respostas = await Promise.all([webhook(corpo), webhook(corpo)])
+
+      expect(respostas.map((r) => r.statusCode)).toEqual([200, 200])
+      expect((await linha())?.status).toBe('ACTIVE')
+      const auditorias = await ownerPrisma.auditLog.count({
+        where: { tenantId: tenant.tenantId, action: 'subscription.activated' },
+      })
+      expect(auditorias).toBe(1)
+    })
   })
 
   it('passada a carência, fica só em leitura; pagando, volta', async () => {

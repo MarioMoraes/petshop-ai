@@ -31,6 +31,9 @@ import { UPGRADE_REF } from './service.js'
 
 const PROVIDER = 'asaas'
 
+/** Reserva em PROCESSING mais velha que isto é de um processo que caiu no meio. */
+const STALE_RESERVATION_MS = 5 * 60_000
+
 /** Status que o pagamento confirmado tira do bloqueio ou do atraso. */
 const REATIVA: readonly TenantStatus[] = ['TRIAL', 'TRIAL_EXPIRED', 'PAST_DUE', 'SUSPENDED']
 
@@ -81,14 +84,30 @@ export async function applyAsaasWebhook(payload: AsaasWebhookPayload): Promise<A
         provider: PROVIDER,
         externalEventId: eventId.slice(0, 80),
         eventType: event.slice(0, 60),
+        status: 'PROCESSING',
       },
     })
   } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-      logger.debug({ eventId, event }, 'evento do Asaas já processado')
+    if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')) {
+      throw error
+    }
+    // A reserva existe. Se ainda está em PROCESSING e é antiga, o processo que a fez caiu
+    // no meio — o catch abaixo nunca rodou —, e esta reentrega a assume. O UPDATE
+    // condicional é a posse: de duas reentregas juntas, só uma o vence.
+    const assumida = await prisma.webhookEvent.updateMany({
+      where: {
+        provider: PROVIDER,
+        externalEventId: eventId.slice(0, 80),
+        status: 'PROCESSING',
+        receivedAt: { lt: new Date(Date.now() - STALE_RESERVATION_MS) },
+      },
+      data: { receivedAt: new Date() },
+    })
+    if (assumida.count === 0) {
+      logger.debug({ eventId, event }, 'evento do Asaas já processado ou em andamento')
       return 'IGNORED'
     }
-    throw error
+    logger.warn({ eventId, event }, 'reserva órfã do Asaas assumida pela reentrega')
   }
 
   try {
@@ -172,6 +191,18 @@ async function aplicar(event: string, payload: AsaasWebhookPayload): Promise<Asa
 
     case 'PAYMENT_OVERDUE':
       if (row.status !== 'ACTIVE') return 'IGNORED'
+      // Fora de ordem: o atraso de uma cobrança que já foi paga chega depois do
+      // pagamento (reentrega do Asaas). O pagamento gravou o fim do período **que esta
+      // cobrança compra**; se o período já vai até lá, ela está quitada e o atraso é velho.
+      if (
+        payment.dueDate &&
+        row.currentPeriodEndsAt &&
+        !ehDiferencaDePlano(payment.externalReference) &&
+        fimDoPeriodo(row.cycle as BillingCycle, payment.dueDate) <= row.currentPeriodEndsAt
+      ) {
+        logger.info({ tenantId: row.tenantId }, 'atraso de cobrança já paga — ignorado')
+        return 'IGNORED'
+      }
       await atualizar(
         row.tenantId,
         {

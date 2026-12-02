@@ -43,6 +43,9 @@ enum UserStatus {
 }
 
 enum WebhookEventStatus {
+  /// Reservado, com o efeito em andamento. Antigo = processo que caiu no meio; a
+  /// reentrega o assume (webhook do Asaas).
+  PROCESSING
   /// Aplicado: o espelho local mudou.
   PROCESSED
   /// Recebido e descartado de propósito — evento que não tratamos, ou carimbo mais
