@@ -331,7 +331,7 @@ export async function AppShell({ active, me, atmosphere = false, children }: App
        * `fixed` de dentro (modal, gaveta) à caixa do painel.
        */}
       <div className="aurora-panel flex min-w-0 flex-1 flex-col lg:m-4 lg:min-h-[calc(100svh-2rem)]">
-        <header className="sticky top-0 z-20 flex items-center justify-between gap-4 bg-surface/60 px-4 py-4 backdrop-blur-xl sm:px-8 lg:top-4 lg:rounded-t-[32px]">
+        <header className="header-capa sticky top-0 z-20 flex items-center justify-between gap-4 bg-surface/60 px-4 py-4 backdrop-blur-xl sm:px-8 lg:top-4 lg:rounded-t-[32px]">
           {/*
            * À esquerda, a saudação — em toda tela, não só no Início — e o que é da
            * conta: o prazo do teste e, para quem trabalha em mais de um estabelecimento,
