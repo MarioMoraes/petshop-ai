@@ -161,7 +161,9 @@ describe('AC-02 — assinatura inválida', () => {
     )
 
     expect(response.statusCode).toBe(401)
-    expect(CLERK_WEBHOOK_SECRET).not.toBe('whsec_' + Buffer.from('segredo-errado').toString('base64'))
+    expect(CLERK_WEBHOOK_SECRET).not.toBe(
+      'whsec_' + Buffer.from('segredo-errado').toString('base64'),
+    )
   })
 })
 
@@ -186,6 +188,54 @@ describe('AC-03 — repetido e fora de ordem', () => {
     })
     expect(user.fullName).toBe('Maria Primeira')
     expect(await ownerPrisma.webhookEvent.count({ where: { externalEventId: id } })).toBe(1)
+  })
+
+  it('quando o processo caiu no meio do evento, então a reentrega o assume', async () => {
+    const session = await givenTenant('orfa')
+    const id = 'msg_orfa'
+    // A reserva que um processo derrubado deixou: PROCESSING, de dez minutos atrás.
+    await ownerPrisma.webhookEvent.create({
+      data: {
+        provider: 'clerk',
+        externalEventId: id,
+        eventType: 'user.updated',
+        status: 'PROCESSING',
+        receivedAt: new Date(Date.now() - 10 * 60_000),
+      },
+    })
+
+    const evento = userEvent(session.clerkUserId, 'orfa@petshop.test', { lastName: 'Retomada' })
+    expect((await callClerkWebhook(evento, { id })).statusCode).toBe(204)
+
+    const user = await ownerPrisma.user.findUniqueOrThrow({
+      where: { clerkUserId: session.clerkUserId },
+    })
+    expect(user.fullName).toBe('Maria Retomada')
+    const linha = await ownerPrisma.webhookEvent.findFirstOrThrow({
+      where: { externalEventId: id },
+    })
+    expect(linha.status).toBe('PROCESSED')
+  })
+
+  it('quando o evento ainda está em andamento noutro processo, então a cópia não o reaplica', async () => {
+    const session = await givenTenant('andamento')
+    const id = 'msg_andamento'
+    await ownerPrisma.webhookEvent.create({
+      data: {
+        provider: 'clerk',
+        externalEventId: id,
+        eventType: 'user.updated',
+        status: 'PROCESSING',
+      },
+    })
+
+    const evento = userEvent(session.clerkUserId, 'andamento@petshop.test', { lastName: 'Copia' })
+    expect((await callClerkWebhook(evento, { id })).statusCode).toBe(204)
+
+    const user = await ownerPrisma.user.findUniqueOrThrow({
+      where: { clerkUserId: session.clerkUserId },
+    })
+    expect(user.fullName).not.toBe('Maria Copia')
   })
 
   it('descarta evento mais antigo que o espelho', async () => {

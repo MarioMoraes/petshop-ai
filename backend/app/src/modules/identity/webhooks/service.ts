@@ -65,6 +65,9 @@ interface ClerkWebhookPayload {
  */
 class UnrecoverableEvent extends Error {}
 
+/** Reserva em PROCESSING mais velha que isto é de um processo que caiu no meio. */
+const STALE_RESERVATION_MS = 5 * 60_000
+
 export async function applyClerkWebhook(
   payload: ClerkWebhookPayload,
   svixId: string,
@@ -86,15 +89,32 @@ export async function applyClerkWebhook(
 
   try {
     await prisma.webhookEvent.create({
-      data: { provider: 'clerk', externalEventId: svixId, eventType },
+      data: { provider: 'clerk', externalEventId: svixId, eventType, status: 'PROCESSING' },
     })
   } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-      // Reentrega ou duas cópias simultâneas do mesmo evento (RN-09).
-      logger.debug({ svixId, eventType }, 'evento do Clerk já processado')
+    if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')) {
+      throw error
+    }
+    /**
+     * A reserva existe. Em PROCESSING e antiga, é de um processo que caiu no meio — o
+     * catch abaixo nunca rodou para soltá-la —, e esta reentrega a assume. O UPDATE
+     * condicional é a posse: de duas reentregas juntas, só uma o vence. Fora isso é
+     * reentrega ou cópia simultânea do mesmo evento (RN-09).
+     */
+    const assumida = await prisma.webhookEvent.updateMany({
+      where: {
+        provider: 'clerk',
+        externalEventId: svixId,
+        status: 'PROCESSING',
+        receivedAt: { lt: new Date(Date.now() - STALE_RESERVATION_MS) },
+      },
+      data: { receivedAt: new Date() },
+    })
+    if (assumida.count === 0) {
+      logger.debug({ svixId, eventType }, 'evento do Clerk já processado ou em andamento')
       return { outcome: 'IGNORED', eventType, reason: 'evento repetido' }
     }
-    throw error
+    logger.warn({ svixId, eventType }, 'reserva órfã do Clerk assumida pela reentrega')
   }
 
   try {
@@ -427,11 +447,7 @@ async function aplicarOrganizationApagada(
  * gateway detecte a divergência e releia o banco, senão continua operando com a
  * permissão de antes por até oito minutos (RN-03).
  */
-async function suspenderVinculo(
-  tenantId: string,
-  userId: string,
-  motivo: string,
-): Promise<number> {
+async function suspenderVinculo(tenantId: string, userId: string, motivo: string): Promise<number> {
   const { count, semAdministrador } = await withTenant(tenantId, async (tx) => {
     const { count } = await tx.membership.updateMany({
       where: { tenantId, userId, status: 'ACTIVE' },
