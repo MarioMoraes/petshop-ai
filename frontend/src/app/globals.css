@@ -224,45 +224,6 @@
   }
 
   /*
-   * O header do Admin gruda a 16px do topo no desktop (`lg:top-4`), para casar com a
-   * margem da lateral — e o conteúdo que rola por baixo aparecia nessa faixa e nos dois
-   * cantos arredondados. Esta capa pinta a faixa e os cantos com o fundo da página: o
-   * `fixed` do `.aurora-bg` faz as luzes casarem sem emenda. O vidro do header continua
-   * vidro, porque a máscara não cobre a área dele.
-   */
-  @media (min-width: 64rem) {
-    .header-capa::before {
-      content: '';
-      position: absolute;
-      top: -1rem;
-      left: -1px;
-      right: -1px;
-      height: calc(1rem + 32px);
-      z-index: -1;
-      pointer-events: none;
-      background-color: var(--color-surface);
-      background-image:
-        radial-gradient(520px 420px at 12% 0%, rgb(255 122 89 / 0.22), rgb(246 244 251 / 0) 70%),
-        radial-gradient(640px 480px at 92% 0%, rgb(123 92 255 / 0.24), rgb(246 244 251 / 0) 70%),
-        radial-gradient(560px 440px at 60% 100%, rgb(19 169 196 / 0.14), rgb(246 244 251 / 0) 70%);
-      background-attachment: fixed;
-      mask-image:
-        linear-gradient(#000, #000),
-        radial-gradient(circle at 100% 100%, transparent 31.5px, #000 32px),
-        radial-gradient(circle at 0 100%, transparent 31.5px, #000 32px);
-      mask-size:
-        100% calc(1rem - 1px),
-        33px 32px,
-        33px 32px;
-      mask-position:
-        0 0,
-        0 1rem,
-        100% 1rem;
-      mask-repeat: no-repeat;
-    }
-  }
-
-  /*
    * O cartão de destaque do Início: tinta escura com uma luz coral → violeta no canto.
    * Texto branco; o chip é vidro, e o ícone leva o tom do assunto clareado.
    */

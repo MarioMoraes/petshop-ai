@@ -306,7 +306,10 @@ export async function AppShell({ active, me, atmosphere = false, children }: App
     : undefined
 
   return (
-    <div className="aurora-bg flex min-h-[100svh]" style={brandStyle}>
+    <div
+      className="aurora-bg flex min-h-[100svh] lg:h-[100svh] lg:overflow-hidden"
+      style={brandStyle}
+    >
       {/*
        * Dentro do `brandStyle`, e não fora: a barra se pinta com `--color-focus`, que é
        * onde a cor de marca do tenant chega. Montada aqui, ela vale para todas as telas
@@ -329,9 +332,13 @@ export async function AppShell({ active, me, atmosphere = false, children }: App
        * mínima, para as duas lerem como dois painéis lado a lado e não como um cartão
        * grudado na página. Sem `backdrop-filter` aqui de propósito — ele prenderia todo
        * `fixed` de dentro (modal, gaveta) à caixa do painel.
+       *
+       * No desktop o painel rola por dentro, e não a janela: o header gruda no topo do
+       * painel e o conteúdo nunca sai da caixa arredondada. Rolando a janela, o header
+       * grudava a 16px do topo e o conteúdo aparecia na faixa acima dele e nos cantos.
        */}
-      <div className="aurora-panel flex min-w-0 flex-1 flex-col lg:m-4 lg:min-h-[calc(100svh-2rem)]">
-        <header className="header-capa sticky top-0 z-20 flex items-center justify-between gap-4 bg-surface/60 px-4 py-4 backdrop-blur-xl sm:px-8 lg:top-4 lg:rounded-t-[32px]">
+      <div className="aurora-panel flex min-w-0 flex-1 flex-col lg:m-4 lg:h-[calc(100svh-2rem)] lg:overflow-y-auto lg:overscroll-contain">
+        <header className="sticky top-0 z-20 flex items-center justify-between gap-4 bg-surface/60 px-4 py-4 backdrop-blur-xl sm:px-8 lg:rounded-t-[32px]">
           {/*
            * À esquerda, a saudação — em toda tela, não só no Início — e o que é da
            * conta: o prazo do teste e, para quem trabalha em mais de um estabelecimento,
@@ -456,7 +463,7 @@ export async function AppShell({ active, me, atmosphere = false, children }: App
          * sem o recorte, criariam rolagem horizontal na página.
          */}
         <main
-          className={`relative flex-1 px-4 pb-16 pt-8 sm:px-8 ${atmosphere ? 'overflow-hidden' : ''}`}
+          className={`relative flex-auto shrink-0 px-4 pb-16 pt-8 sm:px-8 ${atmosphere ? 'overflow-hidden' : ''}`}
         >
           {atmosphere && <Atmosphere />}
           <ContaAviso me={me} />
