@@ -72,6 +72,13 @@ export interface BillingProviderPort {
     email?: string | undefined
     externalReference: string
   }): Promise<{ customerId: string }>
+  /**
+   * O cliente que uma tentativa anterior criou e cuja resposta se perdeu. O Asaas não tem
+   * chave de idempotência e aceita cliente duplicado: quem protege é procurar antes.
+   */
+  findCustomerByReference(externalReference: string): Promise<{ customerId: string } | null>
+  /** As assinaturas `ACTIVE` com este `externalReference` (busca exata do Asaas). */
+  listActiveSubscriptionsByReference(externalReference: string): Promise<string[]>
   createPixSubscription(
     input: PixSubscriptionRequest,
   ): Promise<{ subscriptionId: string; paymentUrl: string | null }>
@@ -143,6 +150,27 @@ function createAsaasPort(): BillingProviderPort {
         externalReference: input.externalReference,
       })
       return { customerId: customer.id }
+    },
+
+    async findCustomerByReference(externalReference) {
+      const page = await call<{ data: Array<{ id: string; deleted?: boolean }> }>(
+        'GET',
+        `/customers?externalReference=${encodeURIComponent(externalReference)}&limit=10`,
+      )
+      const found = page.data.find((customer) => !customer.deleted)
+      return found ? { customerId: found.id } : null
+    },
+
+    async listActiveSubscriptionsByReference(externalReference) {
+      const page = await call<{ data: Array<{ id: string; externalReference?: string | null }> }>(
+        'GET',
+        `/subscriptions?externalReference=${encodeURIComponent(externalReference)}&status=ACTIVE&limit=100`,
+      )
+      // A doc não diz se o filtro é exato; a referência da diferença de plano começa com o
+      // id do tenant, e não pode ser confundida com a assinatura.
+      return page.data
+        .filter((sub) => sub.externalReference === externalReference)
+        .map((sub) => sub.id)
     },
 
     async createPixSubscription(input) {

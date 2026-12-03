@@ -146,8 +146,12 @@ async function startCheckoutUnlocked(
   }
 
   if (input.method === 'PIX') {
+    // O Asaas não tem chave de idempotência: a tentativa anterior pode ter criado o
+    // cliente e a assinatura e perdido a resposta (timeout, ou a leitura do link que
+    // falhou). Procurar pelo `externalReference` antes de criar é o que a doc recomenda.
     const customerId =
       atual?.providerCustomerId ??
+      (await provider.findCustomerByReference(actor.tenantId))?.customerId ??
       (
         await provider.createCustomer({
           name: nome,
@@ -156,6 +160,17 @@ async function startCheckoutUnlocked(
           externalReference: actor.tenantId,
         })
       ).customerId
+    // Só se chega aqui com a linha PENDING ou CANCELED, e a pendência gravada já foi
+    // desfeita acima: toda assinatura ativa do tenant no Asaas é órfã de uma tentativa
+    // cuja resposta se perdeu. Ficando, ela emitiria uma cobrança PIX por mês. Aqui a
+    // falha barra — recomeçar ao lado de uma órfã é justamente o que se quer evitar.
+    for (const orfa of await provider.listActiveSubscriptionsByReference(actor.tenantId)) {
+      await provider.cancelSubscription(orfa)
+      logger.warn(
+        { tenantId: actor.tenantId, subscriptionId: orfa },
+        'assinatura órfã cancelada no Asaas',
+      )
+    }
     const created = await provider.createPixSubscription({
       customerId,
       valueCents,

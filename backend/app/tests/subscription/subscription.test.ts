@@ -41,6 +41,11 @@ interface Chamadas {
 }
 
 let chamadas: Chamadas
+/** O estado do lado do Asaas: o que ele guardou, tenha a resposta chegado ou não. */
+let clientesNoAsaas: Map<string, string>
+let assinaturasAtivas: Array<{ id: string; ref: string }>
+/** Simula a resposta perdida: o Asaas grava e a chamada falha. */
+let perderResposta: 'customer' | 'pix' | null = null
 let configurado = true
 let tenant: SeededTenant
 let admin: Caller
@@ -58,13 +63,25 @@ function dublarAsaas(): void {
   }
   const porta: BillingProviderPort = {
     configured: () => configurado,
-    async createCustomer() {
+    async createCustomer(input) {
       chamadas.customers += 1
-      return { customerId: `cus_${++sequencia}` }
+      const id = `cus_${++sequencia}`
+      clientesNoAsaas.set(input.externalReference, id)
+      if (perderResposta === 'customer') throw new Error('timeout')
+      return { customerId: id }
+    },
+    async findCustomerByReference(ref) {
+      const id = clientesNoAsaas.get(ref)
+      return id ? { customerId: id } : null
+    },
+    async listActiveSubscriptionsByReference(ref) {
+      return assinaturasAtivas.filter((sub) => sub.ref === ref).map((sub) => sub.id)
     },
     async createPixSubscription(input) {
       chamadas.pix.push(input)
       const id = `sub_${++sequencia}`
+      assinaturasAtivas.push({ id, ref: input.externalReference })
+      if (perderResposta === 'pix') throw new Error('timeout')
       return { subscriptionId: id, paymentUrl: `https://sandbox.asaas.com/i/${id}` }
     },
     async createCardCheckout(input) {
@@ -89,8 +106,12 @@ function dublarAsaas(): void {
     },
     async cancelSubscription(subscriptionId) {
       chamadas.cancels.push(subscriptionId)
+      assinaturasAtivas = assinaturasAtivas.filter((sub) => sub.id !== subscriptionId)
     },
   }
+  clientesNoAsaas = new Map()
+  assinaturasAtivas = []
+  perderResposta = null
   setBillingProviderPort(porta)
 }
 
@@ -163,6 +184,38 @@ describe('começar a assinatura', () => {
 
     expect(chamadas.cancels).toEqual([anterior])
     expect(await linha()).toMatchObject({ method: 'CREDIT_CARD', providerSubscriptionId: null })
+  })
+
+  it('quando a resposta do cliente se perde, então a nova tentativa reaproveita o cliente', async () => {
+    perderResposta = 'customer'
+    expect(
+      (await assinar({ plan: 'PRO', method: 'PIX', cpfCnpj: CPF })).statusCode,
+    ).toBeGreaterThanOrEqual(500)
+    perderResposta = null
+
+    expect((await assinar({ plan: 'PRO', method: 'PIX', cpfCnpj: CPF })).statusCode).toBe(201)
+    expect(chamadas.customers).toBe(1)
+    expect((await linha())?.providerCustomerId).toBe(clientesNoAsaas.get(tenant.tenantId))
+  })
+
+  it('quando a resposta da assinatura se perde, então a órfã é cancelada antes da nova', async () => {
+    perderResposta = 'pix'
+    expect(
+      (await assinar({ plan: 'PRO', method: 'PIX', cpfCnpj: CPF })).statusCode,
+    ).toBeGreaterThanOrEqual(500)
+    const orfa = assinaturasAtivas[0]!.id
+    perderResposta = null
+
+    expect((await assinar({ plan: 'PRO', method: 'PIX', cpfCnpj: CPF })).statusCode).toBe(201)
+    expect(chamadas.cancels).toEqual([orfa])
+    expect(assinaturasAtivas).toHaveLength(1)
+    expect((await linha())?.providerSubscriptionId).toBe(assinaturasAtivas[0]!.id)
+  })
+
+  it('a assinatura de outro estabelecimento não é tocada', async () => {
+    assinaturasAtivas.push({ id: 'sub_de_outro', ref: 'outro-tenant' })
+    await assinar({ plan: 'PRO', method: 'PIX', cpfCnpj: CPF })
+    expect(chamadas.cancels).toEqual([])
   })
 
   it('recusa Enterprise, documento inválido e instalação sem Asaas', async () => {

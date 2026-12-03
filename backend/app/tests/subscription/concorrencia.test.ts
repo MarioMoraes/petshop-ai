@@ -41,6 +41,12 @@ function dublarAsaas(): void {
     async createCustomer() {
       return { customerId: `cus_${++sequencia}` }
     },
+    async findCustomerByReference() {
+      return null
+    },
+    async listActiveSubscriptionsByReference() {
+      return []
+    },
     async createPixSubscription() {
       const id = `sub_${++sequencia}`
       pixCriadas.push(id)

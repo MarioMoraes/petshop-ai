@@ -162,6 +162,12 @@ describe('a landing e o checkout leem a mesma tabela', () => {
     const cobrancas: number[] = []
     setBillingProviderPort({
       configured: () => true,
+      async findCustomerByReference() {
+        return null
+      },
+      async listActiveSubscriptionsByReference() {
+        return []
+      },
       async createCustomer() {
         return { customerId: 'cus_1' }
       },
