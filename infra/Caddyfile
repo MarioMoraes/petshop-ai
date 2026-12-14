@@ -390,6 +390,50 @@ fiscal.officestecnologia.com.br {
 	}
 }
 
+# ── Emissor NFS-e (portal + API) ──────────────────────────────────────────────
+#
+# OUTRO sistema nesta máquina, no arranjo da imobiliária: a stack `nfse` roda em
+# docker compose (`/opt/nfse`, repositório MarioMoraes/nfse-nacional-portal,
+# docker-compose.vps.yml), e só a API e o portal entram na rede `borda`, com os
+# aliases `nfse-api` e `nfse-web`. A landing segue em `fiscal.` (bloco acima).
+#
+# `/api/*` vai direto à API (um salto só: é dele que a API lê o X-Forwarded-For,
+# com PROXIES_CONFIAVEIS na faixa da `borda`); o resto é o build estático do React.
+# A CSP é a que o Caddyfile do próprio projeto já aplicava, valendo (não Report-Only):
+# o portal não tem script inline; o Turnstile do autocadastro vem da Cloudflare.
+# Dois níveis abaixo da zona: certificado próprio pelo mesmo DNS-01.
+{$NFSE_DOMAIN:app.fiscal.officestecnologia.com.br} {
+	tls {
+		dns cloudflare {$CLOUDFLARE_API_TOKEN}
+		resolvers 1.1.1.1 8.8.8.8
+	}
+
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		Content-Security-Policy "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+		-Server
+	}
+
+	handle /api/* {
+		reverse_proxy nfse-api:8081
+	}
+
+	handle {
+		reverse_proxy nfse-web:80
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}
+
 # Domínios antigos (antes de virar VitrinyZap, 2026-11-15). Site e landing
 # redirecionam (308, mantém caminho e query: links e QR Codes já divulgados
 # seguem funcionando). A API antiga NÃO redireciona, faz proxy: o APK antigo do
